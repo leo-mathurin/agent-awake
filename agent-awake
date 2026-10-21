@@ -1,0 +1,115 @@
+#!/bin/bash
+# agent-awake — CLI utilisateur : pose, rafraichit et retire les leases lus par
+# le daemon. Ne demande aucun privilege.
+#
+#   agent-awake acquire [id] [label]   pose un lease
+#   agent-awake heartbeat [id]         rafraichit un lease (evite le TTL)
+#   agent-awake release [id]           retire un lease
+#   agent-awake status                 etat courant
+#
+# Sans "id", l'id est extrait du JSON de hook lu sur stdin (champ session_id).
+# Appele depuis un hook, ce script sort TOUJOURS en 0 et n'ecrit rien sur
+# stdout : un probleme de veille ne doit jamais casser un tour d'agent.
+
+LEASE_DIR=${AGENT_AWAKE_LEASE_DIR:-/Users/Shared/agent-awake/leases}
+CONTROL_FIFO=${AGENT_AWAKE_CONTROL_FIFO:-/Users/Shared/agent-awake/control.fifo}
+
+cmd=${1:-status}
+shift 2>/dev/null
+
+# L'id du lease vient de l'argument, sinon de $CLAUDE_SESSION_ID, sinon du JSON
+# de hook sur stdin.
+resolve_id() {
+  local id=${1:-}
+  [ -n "$id" ] && { echo "$id"; return; }
+  [ -n "${CLAUDE_SESSION_ID:-}" ] && { echo "cc-$CLAUDE_SESSION_ID"; return; }
+  if [ ! -t 0 ]; then
+    local payload sid
+    payload=$(cat 2>/dev/null)
+    sid=$(printf '%s' "$payload" \
+      | grep -o '"session_id"[[:space:]]*:[[:space:]]*"[^"]*"' \
+      | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+    [ -n "$sid" ] && { echo "cc-$sid"; return; }
+  fi
+  echo "anon-$PPID"
+}
+
+# Les hooks Claude Code tournent dans leur propre session : $PPID designe un
+# shell ephemere, pas l'agent. On remonte donc la chaine des ancetres jusqu'a
+# trouver un process qui ressemble a un agent. Si on echoue, on renvoie 0 et le
+# daemon se repose alors uniquement sur le TTL du lease.
+find_agent_pid() {
+  local pid=$$ depth=0 comm
+  while [ "$pid" -gt 1 ] && [ "$depth" -lt 12 ]; do
+    comm=$(ps -o comm= -p "$pid" 2>/dev/null | xargs basename 2>/dev/null)
+    case "$comm" in
+      claude|codex|node|bun|claude-code) echo "$pid"; return ;;
+    esac
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    [ -z "$pid" ] && break
+    depth=$(( depth + 1 ))
+  done
+  echo 0
+}
+
+# Le daemon garde le FIFO ouvert en lecture/ecriture. L'ecriture est donc
+# immediate et lui demande de reevaluer les leases sans attendre le polling.
+notify_daemon() {
+  [ -p "$CONTROL_FIFO" ] || return
+  /usr/bin/perl -MFcntl=O_WRONLY,O_NONBLOCK -e '
+    my $path = shift;
+    sysopen(my $fifo, $path, O_WRONLY | O_NONBLOCK) or exit 0;
+    syswrite($fifo, "refresh\n");
+  ' "$CONTROL_FIFO" 2>/dev/null || true
+}
+
+case "$cmd" in
+  acquire)
+    id=$(resolve_id "${1:-}")
+    label=${2:-agent}
+    mkdir -p "$LEASE_DIR" 2>/dev/null
+    printf '%s %s\n' "$(find_agent_pid)" "$label" > "$LEASE_DIR/$id" 2>/dev/null
+    notify_daemon
+    ;;
+  heartbeat|touch)
+    id=$(resolve_id "${1:-}")
+    # touch seulement si le lease existe : un heartbeat ne doit pas ressusciter
+    # une session deja relachee.
+    [ -f "$LEASE_DIR/$id" ] && touch "$LEASE_DIR/$id" 2>/dev/null
+    ;;
+  release)
+    id=$(resolve_id "${1:-}")
+    rm -f "$LEASE_DIR/$id" 2>/dev/null
+    notify_daemon
+    ;;
+  status)
+    echo "=== agent-awake ==="
+    state=$(pmset -g 2>/dev/null | awk '/SleepDisabled/{print $2}')
+    echo "SleepDisabled     : ${state:-0}   $([ "${state:-0}" = 1 ] && echo '(le Mac ne dormira pas capot ferme)' || echo '(veille normale)')"
+    clam=$(ioreg -r -k AppleClamshellState 2>/dev/null | awk -F'= ' '/AppleClamshellCausesSleep/{print $2}')
+    echo "ClamshellSleep    : ${clam:-?}"
+    batt=$(pmset -g batt 2>/dev/null | grep -oE '[0-9]+%' | head -1)
+    src=$(pmset -g batt 2>/dev/null | grep -q "AC Power" && echo secteur || echo batterie)
+    echo "Batterie          : ${batt:-?} ($src)"
+    echo
+    echo "--- leases actifs ---"
+    if compgen -G "$LEASE_DIR/*" > /dev/null; then
+      now=$(date +%s)
+      for f in "$LEASE_DIR"/*; do
+        pid=$(awk 'NR==1{print $1}' "$f"); label=$(awk 'NR==1{print $2}' "$f")
+        age=$(( now - $(stat -f%m "$f" 2>/dev/null || echo "$now") ))
+        alive=$(kill -0 "$pid" 2>/dev/null && echo vivant || echo MORT)
+        printf '  %-28s pid=%-7s %-6s heartbeat il y a %ss\n' "$(basename "$f")" "$pid" "$alive" "$age"
+      done
+    else
+      echo "  (aucun)"
+    fi
+    echo
+    echo "--- 12 dernieres lignes du journal ---"
+    tail -12 /var/log/agent-awake.log 2>/dev/null || echo "  (journal illisible, le daemon tourne-t-il ?)"
+    ;;
+  *)
+    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+esac
+exit 0

@@ -1,0 +1,246 @@
+#!/bin/bash
+
+network_init() {
+  local LC_ALL=C value name maximum
+  HOTSPOT_ENABLED=${HOTSPOT_ENABLED:-0}
+  HOTSPOT_DEVICE_NAME=${HOTSPOT_DEVICE_NAME:-}
+  HOTSPOT_PROBE_INTERVAL=${HOTSPOT_PROBE_INTERVAL:-15}
+  HOTSPOT_FAILURE_ROUNDS=${HOTSPOT_FAILURE_ROUNDS:-3}
+  HOTSPOT_RETRY_INTERVAL=${HOTSPOT_RETRY_INTERVAL:-300}
+  HOTSPOT_JOIN_TIMEOUT=${HOTSPOT_JOIN_TIMEOUT:-20}
+
+  network_phase=monitoring
+  network_failed_rounds=0
+  network_next_probe_at=0
+  network_retry_after=0
+  network_worker_pid=
+  network_worker_deadline=0
+  network_result_dir=
+  network_wait=${POLL_INTERVAL:-15}
+
+  case "$HOTSPOT_ENABLED" in
+    0) return ;;
+    1) ;;
+    *) log "hotspot desactive, HOTSPOT_ENABLED doit valoir 0 ou 1"; HOTSPOT_ENABLED=0; return ;;
+  esac
+  if [ -z "$HOTSPOT_DEVICE_NAME" ] || [ "${#HOTSPOT_DEVICE_NAME}" -gt 255 ] ||
+     [[ "$HOTSPOT_DEVICE_NAME" =~ [[:cntrl:]] ]]; then
+    log "hotspot desactive, nom de l appareil invalide"
+    HOTSPOT_ENABLED=0
+    return
+  fi
+  if [ ! -x "$DAEMON_DIR/agent-awake-hotspot" ]; then
+    log "hotspot desactive, helper natif absent"
+    HOTSPOT_ENABLED=0
+    return
+  fi
+  for name in HOTSPOT_PROBE_INTERVAL HOTSPOT_FAILURE_ROUNDS HOTSPOT_RETRY_INTERVAL HOTSPOT_JOIN_TIMEOUT; do
+    value=${!name}
+    case "$name" in
+      HOTSPOT_FAILURE_ROUNDS|HOTSPOT_JOIN_TIMEOUT) maximum=20 ;;
+      *) maximum=86400 ;;
+    esac
+    if ! [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$value" -gt "$maximum" ]; then
+      log "hotspot desactive, $name invalide"
+      HOTSPOT_ENABLED=0
+      return
+    fi
+  done
+  log "secours hotspot active (appareil=$HOTSPOT_DEVICE_NAME, intervalle=${HOTSPOT_PROBE_INTERVAL}s, echecs=$HOTSPOT_FAILURE_ROUNDS)"
+}
+
+network_worker_cleanup() {
+  local pid
+  # jobs couvre aussi un signal recu entre le lancement et l'affectation de $!.
+  for pid in $(jobs -pr); do
+    kill -KILL "$pid" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+}
+
+network_command() {
+  local output=$1 pid status
+  shift
+  (
+    # Les anciennes versions de curl ne bornent pas tous les corps diffuses.
+    [ "$1" != curl ] || ulimit -f 1
+    exec "$@"
+  ) > "$output" 2>/dev/null &
+  pid=$!
+  wait "$pid"
+  status=$?
+  return "$status"
+}
+
+network_probe() {
+  local dir=$1 code
+  if network_command "$dir/code" curl -q --silent --show-error --noproxy '*' \
+      --connect-timeout 3 --max-time 5 --max-filesize 1024 --proto '=https' \
+      --output "$dir/body" --write-out '%{http_code}' \
+      https://connectivitycheck.gstatic.com/generate_204; then
+    code=$(cat "$dir/code")
+    if [ "$code" = 204 ] && [ -f "$dir/body" ] && [ ! -s "$dir/body" ]; then
+      return 0
+    fi
+  fi
+  if network_command "$dir/code" curl -q --silent --show-error --noproxy '*' \
+      --connect-timeout 3 --max-time 5 --max-filesize 1024 --proto '=https' \
+      --output "$dir/body" --write-out '%{http_code}' \
+      https://captive.apple.com/hotspot-detect.html; then
+    code=$(cat "$dir/code")
+    if [ "$code" = 200 ]; then
+      printf '%s' '<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>' > "$dir/expected"
+      cmp -s "$dir/expected" "$dir/body" && return 0
+      printf '\n' >> "$dir/expected"
+      cmp -s "$dir/expected" "$dir/body" && return 0
+    fi
+  fi
+  return 1
+}
+
+network_join() {
+  network_command "$1/join" "$DAEMON_DIR/agent-awake-hotspot" connect \
+    "$HOTSPOT_DEVICE_NAME" "$LEASE_DIR" "$HOTSPOT_JOIN_TIMEOUT"
+}
+
+network_worker() {
+  trap - EXIT TERM INT
+  exec 3>&-
+  trap network_worker_cleanup EXIT
+  trap 'exit 1' TERM INT
+  local phase=$1 dir=$2 result status
+  case "$phase" in
+    probing|verifying)
+      if network_probe "$dir"; then result=healthy; else result=outage; fi
+      ;;
+    joining)
+      if network_join "$dir"; then status=0; else status=$?; fi
+      case "$status" in
+        0) result=joined ;;
+        *) result=join_failed ;;
+      esac
+      ;;
+  esac
+  printf '%s\n' "$result" > "$dir/result.tmp"
+  mv "$dir/result.tmp" "$dir/result"
+}
+
+network_cancel() {
+  if [ -n "$network_worker_pid" ]; then
+    kill -TERM "$network_worker_pid" 2>/dev/null || true
+    wait "$network_worker_pid" 2>/dev/null || true
+    network_worker_pid=
+  fi
+  if [ -n "$network_result_dir" ]; then
+    rm -rf "$network_result_dir"
+    network_result_dir=
+  fi
+}
+
+network_cleanup() {
+  [ -n "$network_worker_pid" ] || network_worker_pid=$(jobs -pr)
+  network_cancel
+}
+
+network_start() {
+  local phase=$1 now=$2 timeout=12
+  network_phase=$phase
+  network_next_probe_at=$(( now + HOTSPOT_PROBE_INTERVAL ))
+  if ! network_result_dir=$(mktemp -d "${TMPDIR:-/tmp}/agent-awake-network.XXXXXXXX"); then
+    network_result_dir=
+    network_phase=monitoring
+    log "hotspot, impossible de creer le repertoire du worker"
+    return
+  fi
+  [ "$phase" = joining ] && timeout=$HOTSPOT_JOIN_TIMEOUT
+  network_worker "$phase" "$network_result_dir" &
+  network_worker_pid=$!
+  network_worker_deadline=$(( now + timeout ))
+}
+
+network_result() {
+  local result=$1 now=$2 phase=$network_phase
+  case "$phase/$result" in
+    joining/joined|joining/join_failed)
+      case "$result" in
+        joined) log "commande hotspot terminee, verification Internet" ;;
+        join_failed) log "commande hotspot en echec, verification Internet" ;;
+      esac
+      network_start verifying "$now"
+      return
+      ;;
+    probing/healthy|verifying/healthy)
+      if [ "$phase" = verifying ]; then
+        log "Internet retabli apres tentative hotspot"
+      elif [ "$network_failed_rounds" -gt 0 ]; then
+        log "Internet disponible, reseau conserve"
+      fi
+      network_failed_rounds=0
+      ;;
+    probing/outage|verifying/outage)
+      if [ "$phase" = verifying ]; then
+        log "Internet toujours indisponible apres tentative hotspot"
+        network_failed_rounds=0
+      else
+        if [ "$network_failed_rounds" -lt "$HOTSPOT_FAILURE_ROUNDS" ]; then
+          network_failed_rounds=$(( network_failed_rounds + 1 ))
+        fi
+        log "Internet indisponible ($network_failed_rounds/$HOTSPOT_FAILURE_ROUNDS)"
+      fi
+      ;;
+    *)
+      network_failed_rounds=0
+      log "worker reseau interrompu ou resultat invalide, nouvelle sonde differee"
+      ;;
+  esac
+  network_phase=monitoring
+  network_next_probe_at=$(( now + HOTSPOT_PROBE_INTERVAL ))
+  if [ "$network_failed_rounds" -ge "$HOTSPOT_FAILURE_ROUNDS" ] && [ "$now" -ge "$network_retry_after" ]; then
+    network_retry_after=$(( now + HOTSPOT_RETRY_INTERVAL ))
+    log "tentative de connexion au hotspot $HOTSPOT_DEVICE_NAME"
+    network_start joining "$now"
+  elif [ "$now" -lt "$network_retry_after" ]; then
+    network_phase=cooldown
+  fi
+}
+
+network_tick() {
+  local active=$1 now=$2 result=error delay
+  network_wait=${POLL_INTERVAL:-15}
+  [ "$HOTSPOT_ENABLED" = 1 ] || return 0
+  if [ "$active" != 1 ]; then
+    if [ -n "$network_worker_pid" ]; then
+      log "worker reseau annule, activite ou securite insuffisante"
+    fi
+    network_cancel
+    network_phase=monitoring
+    network_failed_rounds=0
+    network_next_probe_at=0
+    return
+  fi
+  if [ -n "$network_worker_pid" ]; then
+    if ! kill -0 "$network_worker_pid" 2>/dev/null; then
+      wait "$network_worker_pid" 2>/dev/null || true
+      network_worker_pid=
+      if [ -f "$network_result_dir/result" ]; then
+        IFS= read -r result < "$network_result_dir/result" || result=error
+      fi
+      network_cancel
+      network_result "$result" "$now"
+    elif [ "$now" -ge "$network_worker_deadline" ]; then
+      log "delai du worker reseau depasse ($network_phase)"
+      network_cancel
+      network_result error "$now"
+    fi
+  elif [ "$now" -ge "$network_next_probe_at" ]; then
+    network_start probing "$now"
+  fi
+  if [ -n "$network_worker_pid" ]; then
+    network_wait=1
+  else
+    delay=$(( network_next_probe_at - now ))
+    if [ "$delay" -gt 0 ] && [ "$delay" -lt "$network_wait" ]; then
+      network_wait=$delay
+    fi
+  fi
+}

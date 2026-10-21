@@ -1,0 +1,41 @@
+#!/bin/bash
+set -eu
+[ "$1" = -q ] || exit 90
+shift
+body='' url='' noproxy='' connect='' timeout='' size='' protocol=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --silent|--show-error) shift ;;
+    --noproxy) noproxy=$2; shift 2 ;;
+    --connect-timeout) connect=$2; shift 2 ;;
+    --max-time) timeout=$2; shift 2 ;;
+    --max-filesize) size=$2; shift 2 ;;
+    --proto) protocol=$2; shift 2 ;;
+    --output) body=$2; shift 2 ;;
+    --write-out) [ "$2" = '%{http_code}' ] || exit 90; shift 2 ;;
+    https://*) url=$1; shift ;;
+    *) exit 90 ;;
+  esac
+done
+[ "$noproxy/$connect/$timeout/$size/$protocol" = '*/3/5/1024/=https' ] || exit 90
+case "$url" in
+  https://connectivitycheck.gstatic.com/generate_204) endpoint=primary ;;
+  https://captive.apple.com/hotspot-detect.html) endpoint=secondary ;;
+  *) exit 90 ;;
+esac
+printf 'probe %s\n' "$endpoint" >> "$TEST_ROOT/calls"
+mode=$(cat "$TEST_ROOT/probe_mode")
+case "$mode/$endpoint" in
+  healthy/primary) : > "$body"; printf 204 ;;
+  one_healthy/secondary|one_healthy_no_lf/secondary|extra_lf/secondary)
+    printf '%s' '<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>' > "$body"
+    [ "$mode" = one_healthy_no_lf ] || printf '\n' >> "$body"
+    [ "$mode" != extra_lf ] || printf '\n' >> "$body"
+    printf 200
+    ;;
+  captive/*) printf '<HTML>Sign in</HTML>' > "$body"; printf 200 ;;
+  redirect/*) : > "$body"; printf 302 ;;
+  wrong204/*) printf 'login' > "$body"; printf 204 ;;
+  stall/*) printf '%s\n' "$$" > "$TEST_ROOT/stalled_pid"; exec /bin/sleep 60 ;;
+  *) exit 6 ;;
+esac

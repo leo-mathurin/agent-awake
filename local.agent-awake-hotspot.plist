@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.agent-awake-hotspot</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/Agent Awake Hotspot.app/Contents/MacOS/AgentAwakeHotspot</string>
+    <string>--serve</string>
+    <string>/Users/Shared/agent-awake/leases</string>
+  </array>
+  <key>AssociatedBundleIdentifiers</key><array><string>local.agent-awake.hotspot</string></array>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>/dev/null</string>
+  <key>StandardErrorPath</key><string>/dev/null</string>
+</dict>
+</plist>

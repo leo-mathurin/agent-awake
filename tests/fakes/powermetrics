@@ -1,0 +1,4 @@
+#!/bin/bash
+level=$(cat "$TEST_ROOT/thermal")
+printf 'thermal %s\n' "$level" >> "$TEST_ROOT/calls"
+printf 'Current pressure level: %s\n' "$level"

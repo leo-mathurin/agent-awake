@@ -1,0 +1,224 @@
+#!/bin/bash
+# pmset disablesleep exige root.
+
+set -uo pipefail
+
+CONF=${AGENT_AWAKE_CONF:-/usr/local/etc/agent-awake.conf}
+
+# --- valeurs par defaut, surchargeables par le fichier de conf ---
+LEASE_DIR=/Users/Shared/agent-awake/leases
+CONTROL_FIFO=/Users/Shared/agent-awake/control.fifo
+LOG_FILE=/var/log/agent-awake.log
+LOG_MAX_BYTES=1048576
+POLL_INTERVAL=15          # secondes entre deux evaluations
+LEASE_TTL=600             # un lease sans heartbeat depuis 10 min est mort
+THERMAL_BLOCK_LEVELS="Heavy Trapping Sleeping"
+THERMAL_STRIKES=2         # echantillons chauds consecutifs avant coupure
+THERMAL_COOLDOWN=300      # apres coupure thermique, interdiction de rallumer
+BATTERY_MIN=10            # % en dessous duquel on laisse dormir
+RELEASE_GRACE=180         # delai avant de rendre la veille apres le dernier agent
+PMSET_SCOPE="-a"          # -a = batterie + secteur, -b = batterie seule
+
+# shellcheck source=/dev/null
+[ -r "$CONF" ] && . "$CONF"
+
+# --- journalisation ---
+log() {
+  local line
+  line="$(date '+%Y-%m-%d %H:%M:%S') $*"
+  if [ -f "$LOG_FILE" ]; then
+    local size
+    size=$(stat -f%z "$LOG_FILE" 2>/dev/null || echo 0)
+    [ "$size" -gt "$LOG_MAX_BYTES" ] && : > "$LOG_FILE"
+  fi
+  echo "$line" >> "$LOG_FILE"
+}
+
+# --- pilotage de pmset ---
+enabled=0
+network_available=0
+
+set_sleep_disabled() {
+  local want=$1
+  pmset $PMSET_SCOPE disablesleep "$want" 2>>"$LOG_FILE"
+}
+
+cleaned=0
+fifo_open=0
+cleanup() {
+  # TERM/INT declenchent cleanup puis exit, qui re-declenche le trap EXIT.
+  # Le guard evite le double appel a pmset, mais la sortie doit rester.
+  if [ "$cleaned" = 0 ]; then
+    cleaned=1
+    [ "$network_available" = 1 ] && network_cleanup
+    log "arret du daemon, disablesleep remis a 0"
+    set_sleep_disabled 0
+    if [ "$fifo_open" = 1 ]; then
+      exec 3>&-
+      fifo_open=0
+    fi
+    rm -f "$CONTROL_FIFO"
+  fi
+  exit 0
+}
+trap cleanup EXIT TERM INT
+
+# --- lecture de la pression thermique ---
+read_thermal() {
+  powermetrics --samplers thermal -n1 -i200 2>/dev/null \
+    | awk -F': ' '/Current pressure level/{gsub(/^ +| +$/,"",$2); print $2; exit}'
+}
+
+# --- etat batterie : "<pct> <ac|batt>" ---
+read_battery() {
+  local out pct src
+  out=$(pmset -g batt 2>/dev/null)
+  pct=$(printf '%s' "$out" | grep -oE '[0-9]+%' | head -1 | tr -d '%')
+  case "$out" in
+    *"AC Power"*) src=ac ;;
+    *)            src=batt ;;
+  esac
+  echo "${pct:-100} $src"
+}
+
+# --- leases poses par les hooks ---
+# Un lease est vivant si son PID tourne encore ET si son mtime est dans le TTL.
+# Les deux conditions comptent : le PID attrape le kill -9, le TTL attrape le
+# hook de fin qui n'a jamais tire.
+scan_leases() {
+  local now f pid label mtime age live=""
+  now=$(date +%s)
+  shopt -s nullglob
+  for f in "$LEASE_DIR"/*; do
+    pid=$(awk 'NR==1{print $1}' "$f" 2>/dev/null)
+    label=$(awk 'NR==1{print $2}' "$f" 2>/dev/null)
+    mtime=$(stat -f%m "$f" 2>/dev/null || echo 0)
+    age=$(( now - mtime ))
+    # pid=0 = parente indeterminee cote hook : seul le TTL fait foi.
+    if [ "${pid:-0}" != 0 ] && ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "$f"; log "lease orphelin supprime: $(basename "$f") (pid=$pid mort)"
+      continue
+    fi
+    if [ "$age" -lt "$LEASE_TTL" ]; then
+      live="$live ${label:-$(basename "$f")}"
+    else
+      rm -f "$f"
+      log "lease perime supprime: $(basename "$f") (age=${age}s > ttl=${LEASE_TTL}s)"
+    fi
+  done
+  shopt -u nullglob
+  echo "${live# }"
+}
+
+DAEMON_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -r "$DAEMON_DIR/agent-awake-network" ]; then
+  # shellcheck source=agent-awake-network
+  . "$DAEMON_DIR/agent-awake-network"
+  network_init
+  network_available=1
+else
+  log "helper reseau absent, secours hotspot indisponible"
+fi
+
+mkdir -p "$LEASE_DIR"
+rm -f "$CONTROL_FIFO"
+mkfifo "$CONTROL_FIFO"
+chown root:staff "$CONTROL_FIFO"
+chmod 0620 "$CONTROL_FIFO"
+exec 3<> "$CONTROL_FIFO"
+fifo_open=1
+
+log "demarrage du daemon (scope=$PMSET_SCOPE poll=${POLL_INTERVAL}s ttl=${LEASE_TTL}s fifo=$CONTROL_FIFO)"
+set_sleep_disabled 0   # on repart toujours d'un etat propre
+
+thermal_strikes=0
+next_thermal_sample=0
+cooldown_until=0
+idle_since=0
+
+while true; do
+  now=$(date +%s)
+  want=0
+  reason=""
+
+  leases=$(scan_leases)
+  if [ -n "$leases" ]; then
+    want=1
+    reason="leases:$leases"
+  fi
+
+  block=""
+
+  # Fail-safe thermique. On ne sonde que si on est deja eveille ou sur le point
+  # de l'etre : powermetrics coute un fork, inutile de le payer au repos.
+  if { [ "$want" = 1 ] || [ "$enabled" = 1 ]; } && [ "$now" -ge "$next_thermal_sample" ]; then
+    next_thermal_sample=$(( now + POLL_INTERVAL ))
+    level=$(read_thermal)
+    hot=0
+    for lvl in $THERMAL_BLOCK_LEVELS; do
+      [ "$level" = "$lvl" ] && hot=1
+    done
+    if [ "$hot" = 1 ]; then
+      if [ "$thermal_strikes" -lt "$THERMAL_STRIKES" ]; then
+        thermal_strikes=$(( thermal_strikes + 1 ))
+        log "pression thermique $level ($thermal_strikes/$THERMAL_STRIKES)"
+      fi
+      if [ "$thermal_strikes" -ge "$THERMAL_STRIKES" ]; then
+        cooldown_until=$(( now + THERMAL_COOLDOWN ))
+      fi
+    else
+      thermal_strikes=0
+    fi
+  fi
+
+  if [ "$thermal_strikes" -ge "$THERMAL_STRIKES" ]; then
+    block="thermique:$level"
+  fi
+  [ "$now" -lt "$cooldown_until" ] && block="${block:-cooldown}"
+
+  # Fail-safe batterie.
+  read -r pct src <<<"$(read_battery)"
+  if [ "$src" = batt ] && [ "$pct" -lt "$BATTERY_MIN" ]; then
+    block="batterie:${pct}%"
+  fi
+
+  # Un fail-safe coupe sans delai. L'absence d'agent, elle, passe par une
+  # temporisation : sinon le Mac s'endort entre deux tours, et les taches de
+  # fond qui survivent au hook Stop se feraient couper l'herbe sous le pied.
+  if [ -n "$block" ]; then
+    target=0
+    idle_since=0
+  elif [ "$want" = 1 ]; then
+    target=1
+    idle_since=0
+  elif [ "$enabled" = 1 ]; then
+    if [ "$idle_since" = 0 ]; then
+      idle_since=$now
+      log "plus aucun agent actif, temporisation de ${RELEASE_GRACE}s avant de rendre la veille"
+    fi
+    if [ $(( now - idle_since )) -lt "$RELEASE_GRACE" ]; then target=1; else target=0; fi
+  else
+    target=0
+  fi
+
+  if [ "$target" != "$enabled" ]; then
+    set_sleep_disabled "$target"
+    if [ "$target" = 1 ]; then
+      log "EVEIL ACTIF <- $reason"
+    else
+      log "VEILLE AUTORISEE <- ${block:-fin de temporisation}"
+      idle_since=0
+    fi
+    enabled=$target
+  fi
+
+  if [ "$network_available" = 1 ]; then
+    network_active=0
+    [ "$want" = 1 ] && [ -z "$block" ] && network_active=1
+    network_tick "$network_active" "$now"
+  fi
+
+  # Un hook peut interrompre l'attente via le FIFO. Sans signal, on conserve
+  # l'evaluation periodique pour les fail-safe et les leases perimes.
+  read -r -t "${network_wait:-$POLL_INTERVAL}" -u 3 _ || true
+done

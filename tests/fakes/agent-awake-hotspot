@@ -1,0 +1,19 @@
+#!/bin/bash
+set -eu
+if [ "$#" != 4 ] || [ "$1" != connect ] || [ "$3" != "$TEST_ROOT/leases" ] || [ "$4" != 20 ]; then
+  printf 'unexpected helper %s\n' "$*" >> "$TEST_ROOT/calls"
+  exit 90
+fi
+printf 'join %s\n' "$2" >> "$TEST_ROOT/calls"
+if [ "$(cat "$TEST_ROOT/join_mode")" = stall ]; then
+  printf '%s\n' "$$" > "$TEST_ROOT/stalled_pid"
+  exec /bin/sleep 60
+fi
+if [ -f "$TEST_ROOT/join_online" ]; then
+  printf 'healthy\n' > "$TEST_ROOT/probe_mode"
+fi
+case "$(cat "$TEST_ROOT/join_mode")" in
+  fail) printf 'failed\n'; exit 14 ;;
+  fail2) printf 'target_missing\n'; exit 10 ;;
+esac
+printf 'request_finished\n'

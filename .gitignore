@@ -1,0 +1,16 @@
+.DS_Store
+/.audit/
+/build/
+/dist/
+/tests/.network.*/
+*.app/
+*.dSYM/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+*.log
+*.err
+/agent-awake.conf.local
+/agent-awake.conf.new
