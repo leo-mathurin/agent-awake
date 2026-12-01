@@ -109,8 +109,9 @@ fake `CLLocationManager`. The actual authorization adapter runs in that build. T
 CoreWLAN, or Sharing. `AA_TESTING_ALLOW_USER_CLIENT` permits a same-user client
 only in a build that also defines `AA_TESTING`. Neither test flag is present in
 the production build. The strict fake build verifies that a non-root peer and a
-non-root client are rejected. Successful transport as UID 0 and rejection of an
-actual server with a different live UID still require an authorized root test.
+non-root client are rejected. The installed root client completed a request in
+the [hotspot field test](../README.md#essai-de-bascule). Rejection of a live
+server with a different UID still requires a separate test.
 
 The suite verifies cancellation, deadlines during blocked calls, malformed
 frames, lease and console changes, callback guards, and manual fresh-process

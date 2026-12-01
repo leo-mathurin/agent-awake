@@ -84,10 +84,7 @@ La configuration et les journaux sont conservés.
 
 ## Préparer le secours iPhone
 
-La fonction reste désactivée par défaut. La découverte native a été observée sur
-macOS 26.6.2, mais l'activation distante et l'association de cette version du
-helper nécessitent encore une vérification réelle autorisée. Ne l'activez pas
-avant cette vérification.
+Le secours iPhone est désactivé par défaut.
 
 Le Mac et l'iPhone doivent utiliser le même compte Apple avec l'identification à
 deux facteurs. Le Wi-Fi et le Bluetooth doivent être actifs sur les deux appareils.
@@ -106,8 +103,8 @@ Une session utilisateur doit être ouverte sur le Mac. Son utilisateur doit poss
 le répertoire des leases. Une session root, `loginwindow`, un propriétaire différent
 ou un répertoire symbolique empêchent la tentative.
 
-Après validation réelle, renseignez le nom exact de l'iPhone affiché dans
-**Partage de connexion** du menu Wi-Fi, puis activez le secours.
+Dans `/usr/local/etc/agent-awake.conf`, renseignez le nom exact de l'iPhone
+affiché sous **Partage de connexion** dans le menu Wi-Fi, puis activez le secours.
 
 ```bash
 HOTSPOT_ENABLED=1
@@ -178,11 +175,22 @@ Le délai total de connexion vaut 20 secondes et ne peut pas dépasser cette val
 Un réglage réseau invalide désactive le secours sans interrompre la gestion de la veille.
 
 Le helper utilise une API privée de macOS. Une mise à jour peut la rendre
-indisponible. La permission réelle d'activer l'iPhone, l'association Wi-Fi,
-l'exécution depuis le LaunchDaemon root, l'écran verrouillé et le capot fermé
-restent à vérifier. Le helper ne demande pas de permission Accessibilité et n'utilise
+indisponible. Le helper ne demande pas de permission Accessibilité et n'utilise
 pas l'interface graphique. Il ne modifie ni les DNS, ni les réseaux préférés,
 ni les réglages de connexion automatique. Il ne restaure pas l'ancien Wi-Fi.
+
+### Essai de bascule
+
+Le 1er décembre 2026, un Mac sous macOS 26.6.2 a quitté la portée de son
+réseau Wi-Fi pendant qu'un agent travaillait. Après trois échecs de sonde,
+le LaunchDaemon a lancé la connexion à l'iPhone configuré. Huit secondes
+après le début de la tentative, une sonde HTTPS indépendante a reçu une
+réponse HTTP 204 avec un corps vide via le hotspot. Le daemon a confirmé le
+retour d'Internet dans son journal 19 secondes après le début de la tentative.
+
+Le LaunchAgent a ensuite redémarré avec un nouveau PID. Le fonctionnement
+avec l'écran verrouillé ou le capot fermé, ainsi que la conservation de
+l'autorisation de localisation après une nouvelle signature, restent à vérifier.
 
 ## Vérifier sans changer de réseau
 
@@ -229,12 +237,6 @@ for script in agent-awake agent-awake-network agent-awake-daemon build-hotspot.s
 done
 shellcheck -x -P . agent-awake-network agent-awake-daemon build-hotspot.sh install.sh uninstall.sh manage-hotspot-agent.sh tests/network.sh tests/fakes/*
 ```
-
-Les tests simulés ne prouvent pas le transport depuis root, l’identité TCC du bundle
-installé, la relance du job installé ou son association au bundle. Ils ne prouvent
-pas l’activation réelle du hotspot ni l’association Wi-Fi. Ces essais restent à
-faire avec une autorisation explicite. La permission après une nouvelle signature,
-l’écran verrouillé et le capot fermé restent aussi à vérifier.
 
 ## Limites de la veille
 
