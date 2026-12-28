@@ -119,6 +119,11 @@ etat_session() {
   loginctl show-session "$id" -p State --value 2>/dev/null || echo unknown
 }
 
+service_session() {
+  local id=${1##*/session-}
+  loginctl show-session "${id%.scope}" -p Service --value 2>/dev/null
+}
+
 charger_supports() {
   supports=()
   local proprietaire mode exe sous_commande reste
@@ -207,7 +212,7 @@ role_processus() {
 # ou un fichier ouvert en ecriture prouvent un travail voulu : il reste protege.
 # Si son etat ou ses sorties sont illisibles, il reste protege aussi.
 sortie_abandonnee() {
-  local pid=$1 sortie erreurs fd cible mode lecteurs statut ignores
+  local pid=$1 sortie erreurs fd cible mode ignores
   # Par SSH sans terminal, nohup garde le tube : c'est SIGHUP ignore qui le trahit.
   ignores=$(awk '/^SigIgn:/ { print $2 }' "/proc/$pid/status" 2>/dev/null)
   [[ $ignores =~ ^[0-9a-f]+$ ]] && (( (0x$ignores & 1) == 0 )) || return 1
@@ -221,13 +226,17 @@ sortie_abandonnee() {
     mode=$(stat -c %A "$fd" 2>/dev/null) || continue
     [[ ${mode:2:1} != w ]] || return 1
   done
-  # Les droits du lien indiquent le sens : r pour un lecteur du tube.
-  for cible in "$sortie" "$erreurs"; do
-    [[ $cible == pipe:* ]] || continue
-    lecteurs=$(timeout 5 find /proc/[0-9]*/fd -maxdepth 1 -type l -perm -u=r \
-      -lname "${cible//[\[\]]/?}" -print -quit 2>/dev/null)
-    statut=$?
-    [ "$statut" -ne 124 ] && [ -z "$lecteurs" ] || return 1
+  # Cote ecriture, POLLERR signale un tube sans lecteur. Toute autre reponse,
+  # erreur comprise, laisse le processus protege.
+  for fd in 1 2; do
+    [[ $fd == 1 || $erreurs == pipe:* ]] || continue
+    timeout 5 /usr/bin/python3 -I -c '
+import os, select, sys
+tube = os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK)
+sonde = select.poll()
+sonde.register(tube, 0)
+sys.exit(0 if any(etat & select.POLLERR for _, etat in sonde.poll(0)) else 1)
+' "/proc/$pid/fd/$fd" 2>/dev/null || return 1
   done
   return 0
 }
@@ -420,7 +429,7 @@ evaluer() {
     # disown) reste une activite. La boucle de Cursor est filtree plus bas.
     etat=$(etat_session "$scope")
     fermee=0
-    [ "$etat" != closing ] || fermee=1
+    if [ "$etat" = closing ] && [ "$(service_session "$scope")" = sshd ]; then fermee=1; fi
     examiner_processus "$pids" "$fermee"
     if [ "$travail" = 1 ]; then
       sessions=$((sessions + 1))
