@@ -1,0 +1,134 @@
+#!/usr/bin/python3 -I
+"""Report idle development servers and their launchers in detached tmux panes."""
+import argparse
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import subprocess
+import tempfile
+import time
+
+CLOCK = os.sysconf("SC_CLK_TCK")
+
+
+def detached_panes(user):
+    # Never open a user's tmux socket as root. A shared window can be attached
+    # in another session, so any attached occurrence takes precedence.
+    account = pwd.getpwnam(user)
+    result = subprocess.run(
+        ["/usr/bin/tmux", "-N", "list-panes", "-a", "-F", "#{pane_pid} #{session_attached}"],
+        user=account.pw_uid, group=account.pw_gid, extra_groups=[],
+        env={"HOME": account.pw_dir, "PATH": "/usr/bin:/bin"}, cwd="/",
+        capture_output=True, text=True, timeout=2, check=False,
+    )
+    if result.returncode:
+        return set()
+    panes, attached = set(), set()
+    for line in result.stdout.splitlines():
+        pid, clients = map(int, line.split())
+        panes.add(pid)
+        if clients:
+            attached.add(pid)
+    return panes - attached
+
+
+def dev_command(exe, args):
+    """Match dev commands, never arbitrary Node/Bun workers or builds."""
+    if exe not in ("node", "bun") or not args:
+        return False
+    if exe == "bun" and args[0] == "--no-env-file":
+        args = args[1:]
+    if args[:1] in (["src/dev.ts"], ["./src/dev.ts"]):
+        return True
+    if args[:1] == ["run"]:
+        args = args[1:]
+        if args[:1] == ["--cwd"]:
+            args = args[2:]
+    if not args:
+        return False
+    if re.fullmatch(r"dev(?::[\w-]+)?", args[0]):
+        return True
+    name = Path(args[0]).name
+    if name in ("vp", "next", "astro", "nuxt", "nuxi"):
+        return args[1:2] == ["dev"]
+    return name in ("vite", "vite.js") and (
+        len(args) == 1 or args[1] in ("dev", "serve") or args[1].startswith("-")
+    )
+
+
+def sample(pid, panes, uid, now):
+    proc = Path("/proc") / str(pid)
+    fields = (proc / "stat").read_text().rsplit(") ", 1)[1].split()
+    parent, sid = int(fields[1]), int(fields[3])
+    if sid not in panes or proc.stat().st_uid != uid:
+        return None
+    args = os.fsdecode((proc / "cmdline").read_bytes()).rstrip("\0").split("\0")
+    if not dev_command((proc / "exe").readlink().name, args[1:]):
+        return None
+    io = dict(line.split(": ") for line in (proc / "io").read_text().splitlines())
+    return parent, {
+        "start": int(fields[19]), "time": now, "cpu": int(fields[11]) + int(fields[12]),
+        "io": int(io["rchar"]) + int(io["wchar"]),
+    }
+
+
+def snapshot(user):
+    panes = detached_panes(user)
+    if not panes:
+        return {}
+    # Start at a TCP listener and walk up only through known launchers. Siblings
+    # and children (tests, builds, jobs) still get examined by the daemon.
+    sockets = subprocess.check_output(["/usr/bin/ss", "-Hltnp"], text=True, timeout=3)
+    uid = pwd.getpwnam(user).pw_uid
+    samples = {}
+    now = time.monotonic()
+    for pid in set(map(int, re.findall(r"\bpid=(\d+),", sockets))):
+        while pid > 1 and str(pid) not in samples:
+            try:
+                result = sample(pid, panes, uid, now)
+            except (FileNotFoundError, ProcessLookupError):
+                break
+            if result is None:
+                break
+            parent, samples[str(pid)] = result
+            pid = parent
+    return samples
+
+
+def idle(old, new):
+    if old is None or old["start"] != new["start"]:
+        return False
+    elapsed = new["time"] - old["time"]
+    cpu = new["cpu"] - old["cpu"]
+    traffic = new["io"] - old["io"]
+    # Allow small heartbeat frames. Count ordinary requests, log output and
+    # computation. An unavailable or stale baseline never authorizes shutdown.
+    return (0 < elapsed <= 60 and 0 <= cpu < 0.02 * CLOCK * elapsed
+            and 0 <= traffic < 128)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--user", required=True)
+    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--diagnose", action="store_true")
+    args = parser.parse_args()
+    current = snapshot(args.user)
+    try:
+        previous = json.loads(args.state.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        previous = {}
+    if not args.diagnose:
+        args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=args.state.parent, delete=False) as out:
+            json.dump(current, out)
+        os.replace(out.name, args.state)
+    for pid, row in current.items():
+        if idle(previous.get(pid), row):
+            print(pid, row["start"])
+
+
+if __name__ == "__main__":
+    main()

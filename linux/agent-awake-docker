@@ -1,0 +1,129 @@
+#!/usr/bin/python3
+"""Measure container work from cumulative Docker counters between checks."""
+import argparse
+import fcntl
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import time
+
+
+class DockerConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(3)
+        self.sock.connect("/var/run/docker.sock")
+
+
+def docker_json(path):
+    connection = DockerConnection("localhost")
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"Docker returned HTTP {response.status}")
+        return json.loads(response.read())
+    finally:
+        connection.close()
+
+
+def snapshot():
+    containers = docker_json("/containers/json")
+    samples = {}
+    supabase = 0
+    for container in containers:
+        if container.get("Labels", {}).get("com.supabase.cli.project"):
+            supabase += 1
+            continue
+        identifier = container["Id"]
+        stats = docker_json(f"/containers/{identifier}/stats?stream=false&one-shot=true")
+        samples[identifier] = {
+            "name": container["Names"][0].lstrip("/"),
+            "time": time.monotonic(),
+            "cpu": stats["cpu_stats"]["cpu_usage"]["total_usage"],
+            "network": sum(network["rx_bytes"] + network["tx_bytes"]
+                           for network in stats.get("networks", {}).values()),
+            "io": sum(item["value"] for item in
+                      (stats["blkio_stats"].get("io_service_bytes_recursive") or [])
+                      if item["op"].lower() in ("read", "write")),
+        }
+    return len(containers), supabase, samples
+
+
+def active(previous, current, cpu_percent, network_bps, io_bps):
+    # A new or restarted container gets a fresh baseline and a grace period.
+    if previous is None:
+        return True
+    elapsed = current["time"] - previous["time"]
+    if elapsed <= 0 or elapsed > 300:
+        return True
+    deltas = {key: current[key] - previous[key] for key in ("cpu", "network", "io")}
+    if min(deltas.values()) < 0:
+        return True
+    return (deltas["cpu"] / elapsed / 10_000_000 >= cpu_percent
+            or deltas["network"] / elapsed >= network_bps
+            or deltas["io"] / elapsed >= io_bps)
+
+
+def thresholds_for(name, overrides, defaults):
+    values = overrides.get(name, {})
+    return tuple(float(values.get(key, default))
+                 for key, default in zip(("cpu_percent", "network_bps", "io_bps"), defaults))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--cpu-percent", type=float, default=5)
+    parser.add_argument("--network-bps", type=float, default=1024)
+    parser.add_argument("--io-bps", type=float, default=4096)
+    parser.add_argument("--thresholds", type=Path,
+                        default=Path("/etc/tour/agent-awake-docker-thresholds.json"))
+    args = parser.parse_args()
+    defaults = (args.cpu_percent, args.network_bps, args.io_bps)
+    try:
+        overrides = json.loads(args.thresholds.read_text())
+    except FileNotFoundError:
+        overrides = {}
+    if not isinstance(overrides, dict):
+        parser.error("Container thresholds must be an object")
+    if any(not isinstance(values, dict) for values in overrides.values()):
+        parser.error("Each container must have a thresholds object")
+    if min(defaults) <= 0 or any(min(thresholds_for(name, overrides, defaults)) <= 0
+                                 for name in overrides):
+        parser.error("Activity thresholds must be positive")
+
+    args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(str(args.state) + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            previous = json.loads(args.state.read_text())
+        except FileNotFoundError:
+            previous = {}
+        total, supabase, samples = snapshot()
+        working = sum(active(previous.get(identifier), sample,
+                             *thresholds_for(sample["name"], overrides, defaults))
+                      for identifier, sample in samples.items())
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=args.state.parent,
+                                             delete=False) as file:
+                temporary = file.name
+                json.dump(samples, file)
+            os.replace(temporary, args.state)
+        finally:
+            if temporary is not None and os.path.exists(temporary):
+                os.unlink(temporary)
+        print(total, working, supabase)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        print(f"Docker activity unavailable: {error}", file=sys.stderr)
+        sys.exit(1)

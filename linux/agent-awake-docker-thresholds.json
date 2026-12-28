@@ -1,0 +1,10 @@
+{
+  "openseo-standalone-runtime-1": {
+    "network_bps": 65536,
+    "io_bps": 65536
+  },
+  "openseo-standalone-storage-1": {
+    "network_bps": 65536,
+    "io_bps": 65536
+  }
+}
