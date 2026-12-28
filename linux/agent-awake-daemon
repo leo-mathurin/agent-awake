@@ -1,0 +1,554 @@
+#!/usr/bin/env bash
+# Agent de presence et d'activite de la tour Ubuntu. Deux heures sans travail
+# declenche un arret propre. Le CLI agent-awake fournit les leases des agents.
+#
+# Ce qui compte comme activite :
+#   - une session de connexion qui fait autre chose que servir de transport a
+#     mutagen, lequel garde des connexions ssh ouvertes en permanence ;
+#   - une session d'agent T3 en cours de demarrage ou d'execution ;
+#   - une saisie recente sur le terminal d'une session restee au prompt ;
+#   - une charge processeur soutenue dans une fenetre de cinq minutes ;
+#   - un vrai processus de travail dans screen ou tmux, meme detache : un
+#     multiplexeur vide ou un serveur de dev detache au repos ne suffit pas.
+#
+# --diagnose evalue les signaux et sort sans arreter la machine.
+
+set -uo pipefail
+
+CONF=${AGENT_AWAKE_CONF:-/etc/tour/agent-awake.env}
+# shellcheck disable=SC1090
+[ ! -f "$CONF" ] || . "$CONF"
+
+INTERVAL=${INTERVAL:-15}
+IDLE_TIMEOUT=${IDLE_TIMEOUT:-7200}
+CHARGE_SEUIL=${CHARGE_SEUIL:-2}
+SAISIE_S=${SAISIE_S:-900}
+AGENT_LEASE_DIR=${AGENT_LEASE_DIR:-/run/user/1000/agent-awake/leases}
+AGENT_LEASE_TTL=${AGENT_LEASE_TTL:-600}
+T3_STATE_DB=${T3_STATE_DB:-/home/leo/.t3/userdata/statev2.sqlite}
+BUN=${BUN:-/home/leo/.bun/bin/bun}
+# bun vit dans le home de cet utilisateur : il est lance sous son identite,
+# jamais en root, pour qu'un binaire remplace ne puisse pas obtenir root.
+T3_USER=${T3_USER:-leo}
+AGENT_AWAKE_SUPPORT=${AGENT_AWAKE_SUPPORT:-/etc/tour/agent-awake-support}
+TMUX_HELPER=${TMUX_HELPER:-/usr/local/lib/tour/agent-awake-tmux}
+TMUX_STATE=${TMUX_STATE:-/run/agent-awake/tmux-activity.json}
+declare -A dev_repos=()
+diagnostic=()
+[[ ${1:-} != --diagnose ]] || diagnostic=(--diagnose)
+DOCKER_ACTIVITY_HELPER=${DOCKER_ACTIVITY_HELPER:-/usr/local/lib/tour/agent-awake-docker}
+DOCKER_ACTIVITY_STATE=${DOCKER_ACTIVITY_STATE:-/run/agent-awake/docker-activity.json}
+DOCKER_CPU_PERCENT=${DOCKER_CPU_PERCENT:-5}
+DOCKER_NETWORK_BPS=${DOCKER_NETWORK_BPS:-1024}
+DOCKER_IO_BPS=${DOCKER_IO_BPS:-4096}
+FSTRIM_INTERVAL=${FSTRIM_INTERVAL:-604800}
+FSTRIM_STAMP=${FSTRIM_STAMP:-/var/lib/tour/fstrim-last-run}
+
+FENETRE_MESURES=${FENETRE_MESURES:-20}
+ACTIF_MESURES=${ACTIF_MESURES:-12}
+REPOS_MESURES=${REPOS_MESURES:-3}
+charge_mesures=()
+charge_soutenue=0
+
+# Processus qui ne servent que de tuyau : une session qui n'a qu'eux dedans ne
+# represente aucun travail.
+TRANSPORT=" sshd sshd-session mutagen-agent mutagen "
+# Un interpreteur seul veut dire un terminal ouvert, pas forcement utilise :
+# c'est la saisie sur son terminal qui tranche.
+SHELLS=" bash sh zsh fish dash -bash login "
+
+# Renvoie l'age en secondes de la derniere saisie sur le terminal d'une session,
+# ou une valeur enorme si la session n'a pas de terminal.
+age_terminal() {
+  local pids=$1 pid tty age plus_recent=999999
+  for pid in $pids; do
+    tty=$(readlink "/proc/$pid/fd/0" 2>/dev/null) || continue
+    case "$tty" in /dev/pts/*|/dev/tty[0-9]*) ;; *) continue ;; esac
+    age=$(( $(date +%s) - $(stat -c %X "$tty" 2>/dev/null || echo 0) ))
+    [ "$age" -lt "$plus_recent" ] && plus_recent=$age
+  done
+  echo "$plus_recent"
+}
+
+ligne_commande() {
+  tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | sed 's/ $//'
+}
+
+# Cursor laisse tourner son serveur distant apres la fermeture de la connexion.
+# Ses processus d'infrastructure, ainsi que leurs descendants, ne representent
+# pas un travail utilisateur.
+processus_cursor() {
+  local courant=$1 parent ligne profondeur=0
+  while [ "$courant" -gt 1 ] 2>/dev/null && [ "$profondeur" -lt 32 ]; do
+    ligne=$(ligne_commande "$courant")
+    case "$ligne" in
+      *'/.cursor-server/'*|*'/cursor-server/'*) return 0 ;;
+    esac
+    parent=$(awk '/^PPid:/ { print $2 }' "/proc/$courant/status" 2>/dev/null) || break
+    [ -n "$parent" ] || break
+    courant=$parent
+    profondeur=$((profondeur + 1))
+  done
+  return 1
+}
+
+# Le programme d'installation distant de Cursor garde une session SSH ouverte
+# avec une boucle "bash -> sleep 10". Apres une deconnexion incomplete, cette
+# boucle peut survivre dans une session systemd en etat closing. La signature
+# reste volontairement stricte pour ne pas ignorer le sleep d'un vrai script.
+attente_cursor() {
+  local pid=$1 parent ligne parent_ligne entree sortie
+  [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = sleep ] || return 1
+  [ "$(ligne_commande "$pid")" = 'sleep 10' ] || return 1
+  parent=$(awk '/^PPid:/ { print $2 }' "/proc/$pid/status" 2>/dev/null) || return 1
+  ligne=$(cat "/proc/$parent/comm" 2>/dev/null) || return 1
+  case "$SHELLS" in *" $ligne "*) ;; *) return 1 ;; esac
+  parent_ligne=$(ligne_commande "$parent")
+  case "$parent_ligne" in bash|sh|zsh|fish|dash|-bash|login) ;; *) return 1 ;; esac
+  entree=$(readlink "/proc/$parent/fd/0" 2>/dev/null) || return 1
+  sortie=$(readlink "/proc/$parent/fd/1" 2>/dev/null) || return 1
+  [ "$entree" = /dev/null ] || return 1
+  case "$sortie" in 'pipe:['*) return 0 ;; esac
+  return 1
+}
+
+etat_session() {
+  local nom=${1##*/} id
+  id=${nom#session-}
+  id=${id%.scope}
+  loginctl show-session "$id" -p State --value 2>/dev/null || echo unknown
+}
+
+charger_supports() {
+  supports=()
+  local proprietaire mode exe sous_commande reste
+  [ -f "$AGENT_AWAKE_SUPPORT" ] || return 0
+  read -r proprietaire mode < <(stat -Lc '%u %a' "$AGENT_AWAKE_SUPPORT" 2>/dev/null)
+  [ "${proprietaire:-}" = 0 ] && [[ "${mode:-}" =~ ^[0-7]+$ ]] || return 0
+  (( (8#$mode & 0022) == 0 )) || return 0
+  while IFS=$'\t' read -r exe sous_commande reste || [ -n "$exe" ]; do
+    [[ "$exe" = /* && -n "$sous_commande" && -z "$reste" ]] || continue
+    exe=$(readlink -e -- "$exe" 2>/dev/null) || continue
+    supports+=("$exe"$'\t'"$sous_commande")
+  done < "$AGENT_AWAKE_SUPPORT"
+}
+
+charger_dev_repos() {
+  local resultat pid debut
+  dev_repos=()
+  pgrep -x 'tmux: server' >/dev/null || return 0
+  # En cas d'erreur, chaque processus reste examine normalement.
+  if ! resultat=$(timeout 7 "$TMUX_HELPER" --user "$T3_USER" --state "$TMUX_STATE" "${diagnostic[@]}"); then
+    echo "mesure tmux indisponible : protection de tous les travaux" >&2
+    return 0
+  fi
+  while read -r pid debut; do
+    [[ $pid =~ ^[0-9]+$ && $debut =~ ^[0-9]+$ ]] || continue
+    dev_repos[$pid]=$debut
+  done <<< "$resultat"
+}
+
+role_processus() {
+  local pid=$1 exe declaration
+  local -a arguments=()
+  role=travail
+  comm=inconnu
+  raison=metadonnees_indisponibles
+  if ! comm=$(cat "/proc/$pid/comm" 2>/dev/null) \
+      || ! exe=$(readlink "/proc/$pid/exe" 2>/dev/null) \
+      || ! { mapfile -d '' -t arguments < "/proc/$pid/cmdline"; } 2>/dev/null \
+      || [ ${#arguments[@]} -eq 0 ]; then
+    comm=${comm:-inconnu}
+    [ -d "/proc/$pid" ] || role=disparu
+    return 0
+  fi
+  raison=processus
+  case "$TRANSPORT" in *" $comm "*) role=transport; return 0 ;; esac
+  # Sondes exactes de tour status et du widget Raycast. Ne jamais exclure
+  # un script Python ordinaire, ni masquer les enfants d'une sonde.
+  if { [[ $exe = "$python_systeme" && ${#arguments[@]} = 3 && ${arguments[1]} = - && ${arguments[2]} = --raycast-system-monitor ]] ||
+       [[ $exe = /usr/bin/systemctl && ${#arguments[@]} = 3 && ${arguments[1]} = is-active && ${arguments[2]} = agent-awake.service ]] ||
+       [[ $exe = /usr/bin/true && ${#arguments[@]} = 1 ]]; }; then
+    role=sonde
+    return 0
+  fi
+  if [[ -n ${dev_repos[$pid]:-} ]]; then
+    local stat
+    local -a champs=()
+    if read -r stat < "/proc/$pid/stat"; then
+      read -r -a champs <<< "${stat##*) }"
+      if [[ ${champs[19]:-} = "${dev_repos[$pid]}" ]]; then
+        role=dev_repos
+        return 0
+      fi
+    fi
+  fi
+  if processus_cursor "$pid" || attente_cursor "$pid"; then
+    role=cursor
+    return 0
+  fi
+  case "$SHELLS" in *" $comm "*) role=shell; return 0 ;; esac
+  case "$comm" in
+    tmux|'tmux: server'|'tmux: client'|SCREEN|screen) role=multiplexeur; return 0 ;;
+  esac
+  for declaration in "${supports[@]}"; do
+    if [[ "$declaration" == "$exe"$'\t'* ]]; then
+      local prefixe=${declaration#*$'\t'}
+      if [[ "${arguments[*]:1}" == "$prefixe" || "${arguments[*]:1}" == "$prefixe "* ]]; then
+        role=support
+        return 0
+      fi
+    fi
+  done
+}
+
+# Un programme coince dans une session SSH fermee n'est plus un travail si sa
+# sortie est un tube que personne ne lit. nohup, une redirection vers un fichier
+# ou un fichier ouvert en ecriture prouvent un travail voulu : il reste protege.
+# Si son etat ou ses sorties sont illisibles, il reste protege aussi.
+sortie_abandonnee() {
+  local pid=$1 sortie erreurs fd cible mode lecteurs statut ignores
+  # Par SSH sans terminal, nohup garde le tube : c'est SIGHUP ignore qui le trahit.
+  ignores=$(awk '/^SigIgn:/ { print $2 }' "/proc/$pid/status" 2>/dev/null)
+  [[ $ignores =~ ^[0-9a-f]+$ ]] && (( (0x$ignores & 1) == 0 )) || return 1
+  sortie=$(readlink "/proc/$pid/fd/1" 2>/dev/null) || return 1
+  erreurs=$(readlink "/proc/$pid/fd/2" 2>/dev/null) || return 1
+  [[ $sortie == 'pipe:['*']' ]] || return 1
+  [[ $erreurs == 'pipe:['*']' || $erreurs == /dev/null ]] || return 1
+  for fd in "/proc/$pid/fd/"*; do
+    cible=$(readlink "$fd" 2>/dev/null) || continue
+    [[ $cible == /* && $cible != /dev/null ]] || continue
+    mode=$(stat -c %A "$fd" 2>/dev/null) || continue
+    [[ ${mode:2:1} != w ]] || return 1
+  done
+  # Les droits du lien indiquent le sens : r pour un lecteur du tube.
+  for cible in "$sortie" "$erreurs"; do
+    [[ $cible == pipe:* ]] || continue
+    lecteurs=$(timeout 5 find /proc/[0-9]*/fd -maxdepth 1 -type l -perm -u=r \
+      -lname "${cible//[\[\]]/?}" -print -quit 2>/dev/null)
+    statut=$?
+    [ "$statut" -ne 124 ] && [ -z "$lecteurs" ] || return 1
+  done
+  return 0
+}
+
+examiner_processus() {
+  local -a file=() descendants=()
+  read -r -a file <<< "${1//$'\n'/ }"
+  local -A vus=()
+  local pid enfants statut i bloquant session_fermee=${2:-0}
+  travail=0
+  terminaux=()
+  for ((i = 0; i < ${#file[@]}; i++)); do
+    pid=${file[$i]}
+    [ -z "${vus[$pid]:-}" ] || continue
+    vus[$pid]=1
+    role_processus "$pid"
+    if [ "$role" = travail ] && [ "$session_fermee" = 1 ] && sortie_abandonnee "$pid"; then
+      role=abandonne
+    fi
+    case "$role" in
+      disparu) continue ;;
+      abandonne)
+        abandonnes_ignores=$((abandonnes_ignores + 1))
+        printf -v bloquant 'pid=%s comm=%q' "$pid" "$comm"
+        abandonnes+=("$bloquant")
+        ;;
+      sonde) sondes_ignorees=$((sondes_ignorees + 1)) ;;
+      dev_repos) terminaux+=("$pid") ;;
+      cursor) cursor_ignores=$((cursor_ignores + 1)); continue ;;
+      travail)
+        travail=1
+        printf -v bloquant 'pid=%s comm=%q raison=%s' "$pid" "$comm" "$raison"
+        bloquants+=("$bloquant")
+        ;;
+      shell|multiplexeur|support) terminaux+=("$pid") ;;
+    esac
+    if [ ${#vus[@]} -ge 4096 ]; then
+      travail=1
+      printf -v bloquant 'pid=%s comm=%q raison=limite_parcours' "$pid" "$comm"
+      bloquants+=("$bloquant")
+      break
+    fi
+    enfants=$(pgrep -P "$pid" 2>/dev/null)
+    statut=$?
+    if [ "$statut" -gt 1 ] && [ -d "/proc/$pid" ]; then
+      travail=1
+      printf -v bloquant 'pid=%s comm=%q raison=descendants_indisponibles' "$pid" "$comm"
+      bloquants+=("$bloquant")
+    fi
+    read -r -a descendants <<< "${enfants//$'\n'/ }"
+    file+=("${descendants[@]}")
+  done
+}
+
+multiplexeur_travaille() {
+  local pid comm liste
+  local -a racines=()
+  if ! liste=$(ps -eo pid=,comm=); then
+    travail=1
+    terminaux=()
+    bloquants+=("raison=multiplexeurs_indisponibles")
+    return 0
+  fi
+  while read -r pid comm; do
+    case "$comm" in
+      tmux|'tmux: server'|'tmux: client'|SCREEN|screen) racines+=("$pid") ;;
+    esac
+  done <<< "$liste"
+  examiner_processus "${racines[*]}"
+  [ "$travail" = 1 ]
+}
+
+maj_charge_soutenue() {
+  local haute=0 somme=0 valeur
+  awk -v c="$charge" -v s="$CHARGE_SEUIL" 'BEGIN { exit !(c >= s) }' && haute=1
+  charge_mesures+=("$haute")
+  if [ ${#charge_mesures[@]} -gt "$FENETRE_MESURES" ]; then
+    charge_mesures=("${charge_mesures[@]:1}")
+  fi
+  for valeur in "${charge_mesures[@]}"; do somme=$((somme + valeur)); done
+  charge_hits=$somme
+  if [ "$charge_soutenue" = 1 ]; then
+    [ "$somme" -le "$REPOS_MESURES" ] && charge_soutenue=0
+  elif [ ${#charge_mesures[@]} -ge "$ACTIF_MESURES" ] && [ "$somme" -ge "$ACTIF_MESURES" ]; then
+    charge_soutenue=1
+  fi
+}
+
+evaluer_agents() {
+  agents_actifs=0
+  local now f pid _label mtime age
+  now=$(date +%s)
+  shopt -s nullglob
+  for f in "$AGENT_LEASE_DIR"/*; do
+    read -r pid _label < "$f" 2>/dev/null || { rm -f "$f"; continue; }
+    mtime=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+    age=$((now - mtime))
+    if [ "${pid:-0}" != 0 ] && ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "$f"
+      continue
+    fi
+    if [ "$age" -ge "$AGENT_LEASE_TTL" ]; then
+      rm -f "$f"
+      continue
+    fi
+    agents_actifs=$((agents_actifs + 1))
+  done
+  shopt -u nullglob
+}
+
+# Les anciennes sessions restent figees apres la migration T3 v2. Lire les
+# executions de tous les fils, y compris les sous-agents, jusqu'a leur fin :
+# attendre un outil ou une mesure fait toujours partie du travail.
+# Une base absente ou illisible doit bloquer l'extinction.
+evaluer_t3() {
+  t3_agents=0
+  t3_claude=0
+  t3_codex=0
+  t3_etat=erreur
+  [ -r "$T3_STATE_DB" ] || return 0
+  [ -x "$BUN" ] || { t3_etat=erreur; return 0; }
+
+  local resultat
+  # shellcheck disable=SC2016
+  resultat=$(timeout 5 runuser -u "$T3_USER" -- env T3_STATE_DB="$T3_STATE_DB" "$BUN" -e '
+    import { Database } from "bun:sqlite";
+    const db = new Database(process.env.T3_STATE_DB, { readonly: true });
+    const terminal = ["completed", "failed", "cancelled", "interrupted", "rolled_back"];
+    const row = db.query(`
+      SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN provider_instance_id = ? THEN 1 ELSE 0 END) AS claude,
+        SUM(CASE WHEN provider_instance_id = ? THEN 1 ELSE 0 END) AS codex
+      FROM orchestration_v2_projection_runs
+      WHERE status IS NULL OR status NOT IN (?, ?, ?, ?, ?)
+    `).get("claudeAgent", "codex", ...terminal);
+    db.close();
+    console.log(`${row.total} ${row.claude ?? 0} ${row.codex ?? 0}`);
+  ' 2>/dev/null) || { t3_etat=erreur; return 0; }
+
+  [[ "$resultat" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]] || return 0
+  read -r t3_agents t3_claude t3_codex <<< "$resultat"
+  t3_etat=ok
+}
+
+# Supabase CLI lance des services de developpement permanents. Leur presence
+# ne suffit pas a prouver une activite ; les agents, sessions, CPU et GPU
+# restent surveilles. Les autres conteneurs ne bloquent l'arret que si leurs
+# compteurs CPU, reseau ou disque montrent un travail reel entre deux mesures.
+evaluer_docker() {
+  local resultat
+  conteneurs=0
+  docker_bloquants=0
+  supabase_ignores=0
+  if ! resultat=$(timeout 10 "$DOCKER_ACTIVITY_HELPER" \
+      --state "$DOCKER_ACTIVITY_STATE" \
+      --cpu-percent "$DOCKER_CPU_PERCENT" \
+      --network-bps "$DOCKER_NETWORK_BPS" \
+      --io-bps "$DOCKER_IO_BPS" 2>/dev/null) \
+      || [[ ! "$resultat" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]]; then
+    signaux+=(docker_indisponible)
+    return 0
+  fi
+  read -r conteneurs docker_bloquants supabase_ignores <<< "$resultat"
+  [ "$docker_bloquants" -eq 0 ] || signaux+=(docker)
+  return 0
+}
+
+evaluer() {
+  signaux=()
+  sessions=0
+  saisie_s=-1
+  cursor_ignores=0
+  closing_ignores=0
+  sondes_ignorees=0
+  abandonnes_ignores=0
+  abandonnes=()
+  bloquants=()
+  python_systeme=$(readlink -e /usr/bin/python3)
+  charger_dev_repos
+  charger_supports
+  local scope pids age etat fermee
+
+  for scope in /sys/fs/cgroup/user.slice/user-*.slice/session-*.scope; do
+    [ -r "$scope/cgroup.procs" ] || continue
+    pids=$(cat "$scope/cgroup.procs" 2>/dev/null)
+    [ -n "$pids" ] || continue
+    # Une session closing n'a plus de terminal utilisable : ses shells ne
+    # comptent pas, mais un travail qui a survecu a la deconnexion (nohup,
+    # disown) reste une activite. La boucle de Cursor est filtree plus bas.
+    etat=$(etat_session "$scope")
+    fermee=0
+    [ "$etat" != closing ] || fermee=1
+    examiner_processus "$pids" "$fermee"
+    if [ "$travail" = 1 ]; then
+      sessions=$((sessions + 1))
+    elif [ "$etat" = closing ]; then
+      closing_ignores=$((closing_ignores + 1))
+    elif [ ${#terminaux[@]} -gt 0 ]; then
+      age=$(age_terminal "${terminaux[*]}")
+      if [ "$saisie_s" -lt 0 ] || [ "$age" -lt "$saisie_s" ]; then saisie_s=$age; fi
+    fi
+  done
+  [ "$sessions" -gt 0 ] && signaux+=(session)
+
+  charge=$(cut -d' ' -f1 /proc/loadavg)
+  maj_charge_soutenue
+  [ "$charge_soutenue" = 1 ] && signaux+=(charge_soutenue)
+
+  # Le nombre reste publie pour le diagnostic, mais seul un descendant de
+  # travail compte comme activite.
+  multiplexeur=$(pgrep -c -x 'screen|SCREEN|tmux|tmux: server' 2>/dev/null || true)
+  multiplexeur=${multiplexeur:-0}
+  multiplexeur_travaille && signaux+=(multiplexeur_travail)
+  if [ ${#terminaux[@]} -gt 0 ]; then
+    age=$(age_terminal "${terminaux[*]}")
+    if [ "$saisie_s" -lt 0 ] || [ "$age" -lt "$saisie_s" ]; then saisie_s=$age; fi
+  fi
+  [ "$saisie_s" -ge 0 ] && [ "$saisie_s" -lt "$SAISIE_S" ] && signaux+=(saisie)
+
+  evaluer_t3
+  if [ "$t3_etat" = erreur ]; then
+    signaux+=(t3_indisponible)
+  elif [ "$t3_agents" -gt 0 ]; then
+    signaux+=(t3_agent)
+  fi
+
+  evaluer_agents
+  [ "$agents_actifs" -gt 0 ] && signaux+=(agent)
+
+  evaluer_docker
+
+  # Un calcul GPU peut n'utiliser presque aucun CPU entre deux kernels.
+  if nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits 2>/dev/null \
+      | grep -Eq '^[[:space:]]*[0-9]+'; then
+    signaux+=(gpu)
+  fi
+
+  return 0
+}
+
+# Execute fstrim au plus une fois par semaine juste avant l'extinction pour
+# inactivite, afin d'eviter le rattrapage en journee tout en gardant le SSD trimme.
+executer_fstrim_si_du() {
+  [ "${FSTRIM_INTERVAL:-0}" -gt 0 ] || return 0
+  local maintenant_trim dernier_trim=0 age_trim
+  maintenant_trim=$(date +%s)
+  if [ -f "$FSTRIM_STAMP" ]; then
+    dernier_trim=$(stat -c %Y "$FSTRIM_STAMP" 2>/dev/null || echo 0)
+  fi
+  age_trim=$((maintenant_trim - dernier_trim))
+  [ "$age_trim" -ge "$FSTRIM_INTERVAL" ] || return 0
+  printf 'maintenance pre-extinction : lancement fstrim (dernier il y a %ss)\n' "$age_trim"
+  if systemctl start fstrim.service; then
+    printf 'maintenance pre-extinction : fstrim termine\n'
+  else
+    printf 'maintenance pre-extinction : fstrim echoue ou expire ; arret maintenu\n' >&2
+  fi
+}
+
+if [ "${1:-}" = --diagnose ]; then
+  evaluer
+  printf 'sessions     %s\n' "$sessions"
+  printf 'saisie_s     %s\n' "$saisie_s"
+  printf 'charge       %s\n' "$charge"
+  printf 'charge_hits  %s/%s\n' "$charge_hits" "$FENETRE_MESURES"
+  printf 'multiplexeur %s\n' "$multiplexeur"
+  printf 'cursor_ignores  %s\n' "$cursor_ignores"
+  printf 'closing_ignores %s\n' "$closing_ignores"
+  printf 'sondes_ignorees %s\n' "$sondes_ignorees"
+  printf 'abandonnes_ignores %s\n' "$abandonnes_ignores"
+  printf 'processus_dev_repos %s\n' "${#dev_repos[@]}"
+  printf 't3_agents    %s (claude=%s codex=%s)\n' "$t3_agents" "$t3_claude" "$t3_codex"
+  printf 't3_etat      %s\n' "$t3_etat"
+  printf 't3_db        %s\n' "$T3_STATE_DB"
+  printf 'agents       %s\n' "$agents_actifs"
+  printf 'conteneurs   %s\n' "$conteneurs"
+  printf 'docker_bloquants %s\n' "$docker_bloquants"
+  printf 'docker_inactifs  %s\n' "$((conteneurs - docker_bloquants - supabase_ignores))"
+  printf 'supabase_ignores %s\n' "$supabase_ignores"
+  printf 'signaux      %s\n' "${signaux[*]}"
+  for bloquant in "${bloquants[@]}"; do printf 'bloquant     %s\n' "$bloquant"; done
+  for bloquant in "${abandonnes[@]}"; do printf 'abandonne    %s\n' "$bloquant"; done
+  printf 'seuils       charge=%s soutenue=%s/%s saisie_s=%s\n' \
+    "$CHARGE_SEUIL" "$ACTIF_MESURES" "$FENETRE_MESURES" "$SAISIE_S"
+  exit 0
+fi
+
+activite=$(date +%s)
+derniers_signaux=non_evalue
+printf 'agent-awake demarre : intervalle=%ss inactivite=%ss t3_db=%s\n' "$INTERVAL" "$IDLE_TIMEOUT" "$T3_STATE_DB"
+while :; do
+  maintenant=$(date +%s)
+  evaluer
+  if [ "${signaux[*]}" != "$derniers_signaux" ]; then
+    printf 'activite : %s (docker=%s/%s)\n' \
+      "${signaux[*]:-aucune}" "$docker_bloquants" "$conteneurs"
+    derniers_signaux=${signaux[*]}
+  fi
+  if [ ${#signaux[@]} -gt 0 ]; then
+    activite=$maintenant
+  elif [ $(( maintenant - activite )) -ge "$IDLE_TIMEOUT" ]; then
+    # Recontrole au moment de l'arret pour ne pas couper un travail lance
+    # pendant le dernier intervalle.
+    evaluer
+    if [ ${#signaux[@]} -eq 0 ]; then
+      executer_fstrim_si_du
+      # Recontrole apres fstrim au cas ou une activite aurait repris pendant la maintenance.
+      evaluer
+      if [ ${#signaux[@]} -eq 0 ]; then
+        printf 'inactif depuis %ss : extinction propre\n' "$IDLE_TIMEOUT"
+        if systemctl poweroff; then
+          exit 0
+        fi
+        printf 'extinction refusee ; nouveau delai de securite\n' >&2
+      else
+        printf 'activite reprise pendant la maintenance pre-extinction : %s\n' "${signaux[*]}"
+      fi
+    fi
+    activite=$(date +%s)
+  fi
+
+  sleep "$INTERVAL"
+done

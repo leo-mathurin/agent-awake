@@ -1,0 +1,4 @@
+/home/leo/.local/bin/aac	listen
+/usr/bin/rex	login-server session
+/usr/bin/rex	server run
+/usr/lib/android-sdk/platform-tools/adb	-L tcp:5037 fork-server server

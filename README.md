@@ -4,6 +4,9 @@ Empêche le Mac de dormir tant qu'un agent travaille. Le daemon autorise la veil
 si le Mac chauffe ou si sa batterie descend trop bas. Un secours Wi-Fi vers un
 Instant Hotspot peut réveiller le partage de connexion de l'iPhone pendant le travail.
 
+La version Ubuntu, qui éteint la machine quand plus rien ne travaille, est dans
+[`linux/`](linux/README.md).
+
 ## Architecture
 
 Les hooks appellent `agent-awake acquire`, `heartbeat` et `release`. La CLI écrit
