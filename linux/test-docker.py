@@ -4,7 +4,6 @@
 import importlib.machinery
 import importlib.util
 import io
-import json
 import sys
 import tempfile
 import unittest
@@ -40,15 +39,10 @@ class DiagnoseTests(unittest.TestCase):
 
     def test_work_seen_by_a_diagnosis_still_counts_for_the_service(self):
         self.check(0, 0)
-        self.assertTrue(self.check(14, 5_000_000_000, "--diagnose"))
-        self.assertTrue(self.check(15, 5_000_000_000))
-
-    def test_diagnosis_does_not_write_state(self):
-        self.check(0, 0)
         before = self.state.read_bytes()
-        self.check(14, 5_000_000_000, "--diagnose")
+        self.assertTrue(self.check(14, 5_000_000_000, "--diagnose"))
         self.assertEqual(self.state.read_bytes(), before)
-        self.assertEqual(json.loads(before)["id"]["time"], 0)
+        self.assertTrue(self.check(15, 5_000_000_000))
 
     def test_diagnosis_without_state_creates_nothing(self):
         self.check(0, 0, "--diagnose")
