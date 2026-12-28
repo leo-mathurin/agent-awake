@@ -47,4 +47,5 @@ Le diagnostic montre ce qui garde la tour allumée. Il n'éteint rien.
 sudo /usr/local/lib/tour/agent-awake-daemon --diagnose
 python3 linux/test-t3.py
 python3 linux/test-abandoned.py
+python3 linux/test-docker.py
 ```

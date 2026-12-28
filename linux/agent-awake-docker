@@ -75,6 +75,13 @@ def thresholds_for(name, overrides, defaults):
                  for key, default in zip(("cpu_percent", "network_bps", "io_bps"), defaults))
 
 
+def load_state(path):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, required=True)
@@ -83,6 +90,8 @@ def main():
     parser.add_argument("--io-bps", type=float, default=4096)
     parser.add_argument("--thresholds", type=Path,
                         default=Path("/etc/tour/agent-awake-docker-thresholds.json"))
+    parser.add_argument("--diagnose", action="store_true",
+                        help="compare with the saved counters without replacing them")
     args = parser.parse_args()
     defaults = (args.cpu_percent, args.network_bps, args.io_bps)
     try:
@@ -97,17 +106,23 @@ def main():
                                  for name in overrides):
         parser.error("Activity thresholds must be positive")
 
+    def working(previous, samples):
+        return sum(active(previous.get(identifier), sample,
+                          *thresholds_for(sample["name"], overrides, defaults))
+                   for identifier, sample in samples.items())
+
+    if args.diagnose:
+        # The state is replaced atomically, so reading it needs no lock.
+        previous = load_state(args.state)
+        total, supabase, samples = snapshot()
+        print(total, working(previous, samples), supabase)
+        return
+
     args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(str(args.state) + ".lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            previous = json.loads(args.state.read_text())
-        except FileNotFoundError:
-            previous = {}
+        previous = load_state(args.state)
         total, supabase, samples = snapshot()
-        working = sum(active(previous.get(identifier), sample,
-                             *thresholds_for(sample["name"], overrides, defaults))
-                      for identifier, sample in samples.items())
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", dir=args.state.parent,
@@ -118,7 +133,7 @@ def main():
         finally:
             if temporary is not None and os.path.exists(temporary):
                 os.unlink(temporary)
-        print(total, working, supabase)
+        print(total, working(previous, samples), supabase)
 
 
 if __name__ == "__main__":

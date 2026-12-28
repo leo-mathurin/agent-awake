@@ -386,7 +386,7 @@ evaluer_docker() {
       --state "$DOCKER_ACTIVITY_STATE" \
       --cpu-percent "$DOCKER_CPU_PERCENT" \
       --network-bps "$DOCKER_NETWORK_BPS" \
-      --io-bps "$DOCKER_IO_BPS" 2>/dev/null) \
+      --io-bps "$DOCKER_IO_BPS" "${diagnostic[@]}" 2>/dev/null) \
       || [[ ! "$resultat" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]]; then
     signaux+=(docker_indisponible)
     return 0
